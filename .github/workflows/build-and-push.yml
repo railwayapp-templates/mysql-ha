@@ -413,6 +413,92 @@ jobs:
             -t "${{ env.IMAGE_PREFIX }}/mysql:${{ matrix.mysql_version }}${{ env.BETA_SUFFIX }}" \
             "$img"
 
+  # Point each bare-major tag (`:8`, `:9`) at the series build that Docker
+  # Hub's own `mysql:<major>` stands for, so `mysql-ha/mysql:9` follows
+  # `mysql:9` (the 9.7 LTS line today, 8.4 for `:8`). The series is read from
+  # upstream on every run, never hardcoded. Only a tag reference moves: the
+  # digest is the one the series job above published after its
+  # bundled-version guard, so no new image is minted here.
+  tag-mysql-majors:
+    needs: [discover-mysql-series, build-mysql-wrapper-amd64]
+    # Runs even when one series build failed (fail-fast is off above): the
+    # major tag copies whatever its series tag holds, which is the last
+    # build that passed the guard.
+    if: ${{ !cancelled() && needs.discover-mysql-series.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point the major tags at upstream's series
+        env:
+          SERIES: ${{ needs.discover-mysql-series.outputs.series }}
+        run: |
+          IMG="${{ env.IMAGE_PREFIX }}/mysql"
+
+          token=$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/mysql:pull" \
+            | jq -r .token)
+          if [ -z "$token" ] || [ "$token" = "null" ]; then
+            echo "could not obtain an anonymous pull token" >&2
+            exit 1
+          fi
+
+          # HEAD on the manifest: returns the tag's digest and does not count
+          # against Docker Hub's pull limit.
+          upstream_digest() {
+            curl -fsSI --retry 5 --retry-all-errors --retry-delay 5 \
+              -H "Authorization: Bearer $token" \
+              -H "Accept: application/vnd.oci.image.index.v1+json" \
+              -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+              "https://registry-1.docker.io/v2/library/mysql/manifests/$1" \
+              | tr -d '\r' \
+              | awk 'tolower($1) == "docker-content-digest:" { print $2 }'
+          }
+
+          failed=0
+          for major in $MYSQL_SUPPORTED_MAJORS; do
+            want=$(upstream_digest "$major" || true)
+            if [ -z "$want" ]; then
+              echo "could not read the digest of mysql:${major}" >&2
+              failed=1
+              continue
+            fi
+
+            match=""
+            for series in $(echo "$SERIES" | jq -r '.[]' | grep -E "^${major}\.[0-9]+$" | sort -rV); do
+              if [ "$(upstream_digest "$series" || true)" = "$want" ]; then
+                match="$series"
+                break
+              fi
+            done
+
+            # A major tag that matches no series (upstream mid-push, or a
+            # tag scheme change) stays where it is: a stale tag is better
+            # than one moved to a guessed series.
+            if [ -z "$match" ]; then
+              echo "mysql:${major} matches no discovered series; leaving :${major} untouched" >&2
+              failed=1
+              continue
+            fi
+
+            echo "mysql:${major} is the ${match} series upstream"
+            docker buildx imagetools create \
+              -t "$IMG:${major}${{ env.BETA_SUFFIX }}" \
+              "$IMG:${match}${{ env.BETA_SUFFIX }}"
+          done
+          exit "$failed"
+
   # Build haproxy image for AMD64
   build-haproxy-amd64:
     needs: [changes, build-rust-binaries-haproxy-amd64]

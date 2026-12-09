@@ -384,11 +384,17 @@ replication and admin grants; converting again recreates it.
 
 | Image | GHCR path | Base |
 |---|---|---|
-| `mysql-wrapper` | `ghcr.io/railwayapp-templates/mysql-ha/mysql:<major.minor>` (every `X.Y` series Docker Hub publishes for majors 8 and 9) | `mysql:<major.minor>` |
+| `mysql-wrapper` | `ghcr.io/railwayapp-templates/mysql-ha/mysql:<major.minor>` (every `X.Y` series Docker Hub publishes for majors 8 and 9), plus `:<major>` | `mysql:<major.minor>` |
 | `haproxy` | `ghcr.io/railwayapp-templates/mysql-ha/haproxy:3.2` | `haproxy:3.2-alpine` |
 
-No image carries a floating `:latest` tag — every published tag pins an
-exact MySQL/HAProxy version or commit SHA.
+No image carries a floating `:latest` tag. A `major.minor` tag or a commit
+SHA tag pins an exact MySQL/HAProxy series or build.
+
+The bare-major tags `mysql:8` and `mysql:9` follow Docker Hub's own
+`mysql:<major>`: each run reads which series the upstream tag is on (8.4 and
+9.7, the LTS lines, as of 2026-12-09) and points ours at that series' build.
+They carry no build of their own, and a run that cannot match upstream's tag
+to a series leaves them where they are.
 
 Every `major.minor` tag is a real, continuously rebuilt build line (daily +
 on every wrapper change), not a frozen alias: a MySQL data dir cannot be
