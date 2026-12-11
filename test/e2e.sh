@@ -4802,14 +4802,15 @@ wait_uploaded() {
 # that a healthy restart afterwards does not run it again.
 t_interrupted_server_upgrade_is_finished_on_boot() {
   local prev; prev="$(seed_prev_version)"
-  local node=upgrade-node vol=mysql-ha-e2e-vol-upgrade-node
+  local node=upgrade-node vol=mysql-ha-e2e-vol-upgrade-node seed_vol=mysql-ha-e2e-vol-upgrade-seed
   log "t_interrupted_server_upgrade_is_finished_on_boot (seed mysql:$prev, kill the $MYSQL_VERSION server upgrade, boot the wrapper)"
   docker rm -f upgrade-seed upgrade-kill "$node" >/dev/null 2>&1
-  docker volume rm "$vol" >/dev/null 2>&1
+  docker volume rm "$vol" "$seed_vol" >/dev/null 2>&1
   docker volume create --label "$LABEL" "$vol" >/dev/null
+  docker volume create --label "$LABEL" "$seed_vol" >/dev/null
 
   docker run -d --label "$LABEL" --name upgrade-seed \
-    -v "$vol:/var/lib/mysql" -e MYSQL_ROOT_PASSWORD="$ROOT_PW" -e MYSQL_DATABASE=railway \
+    -v "$seed_vol:/var/lib/mysql" -e MYSQL_ROOT_PASSWORD="$ROOT_PW" -e MYSQL_DATABASE=railway \
     "mysql:$prev" mysqld --performance_schema=0 >/dev/null
   wait_until 240 "seed mysqld up" \
     bash -c 'docker exec upgrade-seed mysql -uroot -p'"$ROOT_PW"' -e "SELECT 1" >/dev/null 2>&1' \
@@ -4825,26 +4826,45 @@ t_interrupted_server_upgrade_is_finished_on_boot() {
 
   # The wrapper image's own mysqld, booted the way upstream boots it, so the
   # step being killed is exactly the one the wrapper has to finish.
-  docker run -d --label "$LABEL" --name upgrade-kill \
-    -v "$vol:/var/lib/mysql" -e MYSQL_ROOT_PASSWORD="$ROOT_PW" \
-    --entrypoint docker-entrypoint.sh "$IMAGE" mysqld >/dev/null
-  local deadline=$((SECONDS + 240)) killed=0
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    if docker logs upgrade-kill 2>&1 | grep -q "MY-013381.*started"; then
-      sleep "${UPGRADE_KILL_DELAY:-2}"
-      docker kill -s KILL upgrade-kill >/dev/null 2>&1 && killed=1
+  #
+  # How long the server step lasts depends on the machine, so a kill at one
+  # fixed delay sometimes lands after the step is over (2 of the 10 full CI
+  # runs up to 2026-12-09, with the single 2 s delay this used to have). Each
+  # attempt starts from a fresh copy of the seed and kills sooner than the one
+  # before; the last one kills as soon as the step is seen to start.
+  local delays="${UPGRADE_KILL_DELAYS:-2 1 0.5 0}" delay deadline killed interrupted=0
+  for delay in $delays; do
+    docker rm -f upgrade-kill >/dev/null 2>&1
+    docker run --rm --label "$LABEL" \
+      -v "$seed_vol:/src:ro" -v "$vol:/dst" \
+      alpine sh -c 'find /dst -mindepth 1 -delete && cp -a /src/. /dst/' >/dev/null \
+      || { bad "copying the interrupted-upgrade seed failed"; return; }
+    docker run -d --label "$LABEL" --name upgrade-kill \
+      -v "$vol:/var/lib/mysql" -e MYSQL_ROOT_PASSWORD="$ROOT_PW" \
+      --entrypoint docker-entrypoint.sh "$IMAGE" mysqld >/dev/null
+    deadline=$((SECONDS + 240)) killed=0
+    while [ "$SECONDS" -lt "$deadline" ]; do
+      if docker logs upgrade-kill 2>&1 | grep -q "MY-013381.*started"; then
+        sleep "$delay"
+        docker kill -s KILL upgrade-kill >/dev/null 2>&1 && killed=1
+        break
+      fi
+      [ "$(docker inspect -f '{{.State.Running}}' upgrade-kill 2>/dev/null)" = true ] || break
+      sleep 0.2
+    done
+    if [ "$killed" != 1 ]; then
+      bad "never saw the server upgrade start (or mysqld exited first)"; dump_node_log upgrade-kill; return
+    fi
+    if ! docker logs upgrade-kill 2>&1 | grep -q "MY-013381.*completed"; then
+      interrupted=1
       break
     fi
-    [ "$(docker inspect -f '{{.State.Running}}' upgrade-kill 2>/dev/null)" = true ] || break
-    sleep 0.2
+    log "the kill $delay s into the server upgrade landed after it completed ($(docker logs upgrade-kill 2>&1 | grep "MY-013381" | awk '{print $1}' | paste -sd' ' -)); trying again from the seed, sooner"
   done
-  if [ "$killed" != 1 ]; then
-    bad "never saw the server upgrade start (or mysqld exited first)"; dump_node_log upgrade-kill; return
+  if [ "$interrupted" != 1 ]; then
+    bad "the server upgrade completed before every kill (delays tried: $delays s); nothing was interrupted"; return
   fi
-  if docker logs upgrade-kill 2>&1 | grep -q "MY-013381.*completed"; then
-    bad "the kill landed after the server upgrade completed; nothing was interrupted (lower UPGRADE_KILL_DELAY)"; return
-  fi
-  ok "killed mysqld inside the server upgrade step"
+  ok "killed mysqld inside the server upgrade step ($delay s after it started)"
   docker rm -f upgrade-kill >/dev/null
 
   # mysqld records the new version in mysql_upgrade_history before the
@@ -4889,7 +4909,7 @@ t_interrupted_server_upgrade_is_finished_on_boot() {
     || { bad "the pass ran $passes times across a healthy restart"; dump_node_log "$node"; }
 
   docker rm -f "$node" >/dev/null
-  docker volume rm "$vol" >/dev/null 2>&1
+  docker volume rm "$vol" "$seed_vol" >/dev/null 2>&1
 }
 
 
