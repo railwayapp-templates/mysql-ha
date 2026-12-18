@@ -101,6 +101,22 @@ COPY --from=rust-binaries --chmod=755 /mysql-wrapper /usr/local/bin/mysql-wrappe
 # the same one deferred there: start as root, chown /var/lib/mysql to the
 # mysql user at runtime, then drop privileges before exec'ing mysqld.
 
+# glibc malloc, the allocator of the official mysqld binary, raises its trim
+# and mmap thresholds on its own the first time the server frees a large
+# block (up to 64 MiB and 32 MiB). From then on every connection thread's
+# arena keeps tens of megabytes of freed memory instead of returning it, and
+# the server's resident memory climbs with the number of connections it has
+# ever served at once. Setting either threshold makes both static.
+#   trim_threshold = 128 KiB: glibc's own starting value, so the free top of
+#     each arena goes back to the system as soon as it passes that size.
+#   mmap_threshold = 4 MiB: with the trim threshold alone, every allocation
+#     over 128 KiB (a sort buffer is 256 KiB) is its own mmap and munmap, and
+#     a sort-heavy read workload ran at half speed. At 4 MiB those buffers
+#     come from the arena; only larger blocks are mapped, and a mapped block
+#     is returned the moment it is freed.
+# A service variable of the same name replaces this value.
+ENV GLIBC_TUNABLES=glibc.malloc.trim_threshold=131072:glibc.malloc.mmap_threshold=4194304
+
 VOLUME ["/var/lib/mysql"]
 
 # 3306   = MySQL client port — also carries Group Replication traffic

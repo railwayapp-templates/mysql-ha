@@ -3102,6 +3102,57 @@ t_pitr_archive_root_belongs_to_one_service() {
 # shape where a restore runs: a fork with a bare-host recover endpoint ends
 # its attempt with a refused/recover-config verdict naming the variable — not
 # a boot that never reaches a verdict.
+# proc_env <node> <user> <comm> <name> — the value of one environment variable
+# of a running process with that command name, read as <user>: /proc/N/environ
+# is readable only by the process's own user (root inside `docker exec` has
+# no ptrace rights over a process another user owns). A defunct process of
+# the same name (the entrypoint's init-phase server) has no environ and is
+# skipped.
+proc_env() {
+  docker exec -u "$2" "$1" sh -c \
+    'for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null)" = "'"$3"'" ] && { tr "\0" "\n" < "$d/environ"; } 2>/dev/null | sed -n "s/^'"$4"'=//p"; done | head -1'
+}
+
+# 2026-12-18, Station cluster "Railway MySQL memory grows unbounded": glibc
+# malloc raises its trim and mmap thresholds after the first large free, and
+# each connection thread's arena then keeps tens of megabytes of freed memory
+# (measured on Railway: 3.8 GB against 0.57 GB after the same 64-connection
+# load). The image pins both thresholds through GLIBC_TUNABLES; this asserts
+# the serving mysqld starts with them, and that a service variable still
+# replaces the image's value.
+#
+# glibc 2.34 parses the variable in place and ends the string at the first
+# ":", so mysqld's own /proc environ shows only the first tunable. The whole
+# value is read from the wrapper (static musl, never parses it), which is the
+# environment mysqld inherits; mysqld's is checked for the first tunable.
+t_mysqld_starts_with_the_malloc_thresholds() {
+  local t="t_mysqld_starts_with_the_malloc_thresholds"
+  log "$t"
+  docker rm -f mysql-malloc mysql-malloc-own >/dev/null 2>&1
+  docker volume rm mysql-ha-e2e-vol-mysql-malloc mysql-ha-e2e-vol-mysql-malloc-own >/dev/null 2>&1
+  start_standalone mysql-malloc
+  start_standalone mysql-malloc-own -e GLIBC_TUNABLES=glibc.malloc.arena_max=4
+  wait_standalone_sql_ready mysql-malloc 240 && wait_standalone_sql_ready mysql-malloc-own 240 \
+    || { bad "$t" "standalone never served SQL"; docker logs mysql-malloc 2>&1 | tail -30; return; }
+
+  local trim="glibc.malloc.trim_threshold=131072" mmap="glibc.malloc.mmap_threshold=4194304"
+  local got; got="$(proc_env mysql-malloc root mysql-wrapper GLIBC_TUNABLES)"
+  [ "$got" = "$trim:$mmap" ] \
+    && ok "the container environment carries both malloc thresholds" \
+    || bad "$t" "the wrapper's GLIBC_TUNABLES is '$got', want '$trim:$mmap'"
+  got="$(proc_env mysql-malloc mysql mysqld GLIBC_TUNABLES)"
+  case "$got" in
+    "$trim"*) ok "mysqld inherits the malloc thresholds" ;;
+    *) bad "$t" "mysqld's GLIBC_TUNABLES is '$got', want it to start with '$trim'" ;;
+  esac
+  got="$(proc_env mysql-malloc-own mysql mysqld GLIBC_TUNABLES)"
+  [ "$got" = "glibc.malloc.arena_max=4" ] \
+    && ok "a GLIBC_TUNABLES service variable replaces the image's value" \
+    || bad "$t" "the service's own GLIBC_TUNABLES did not reach mysqld: '$got'"
+  docker rm -f mysql-malloc mysql-malloc-own >/dev/null 2>&1
+  docker volume rm mysql-ha-e2e-vol-mysql-malloc mysql-ha-e2e-vol-mysql-malloc-own >/dev/null 2>&1
+}
+
 t_pitr_malformed_archive_config_refuses_archiving_not_the_database() {
   log "t_pitr_malformed_archive_config_refuses_archiving_not_the_database"
   docker rm -f mysql-pitr-badshape mysql-pitr-nosibling mysql-pitr-badshape-restore >/dev/null 2>&1
@@ -6176,6 +6227,7 @@ ALL_TESTS=(
   t_boot_wedged_member_self_heals
   t_stuck_error_member_self_heals
   t_no_quorum_no_wipe
+  t_mysqld_starts_with_the_malloc_thresholds
   t_pitr_archive_and_restore_to_point_in_time
   t_pitr_restore_replays_account_statements_on_the_dumped_accounts
   t_pitr_full_backup_endpoint_wakes_the_archiver
