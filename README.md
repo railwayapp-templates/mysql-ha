@@ -147,6 +147,11 @@ keeps retrying.
 
 ## The HAProxy stats page
 
+The same port answers `GET /primary` with 200 while the write backend has a
+server up and 503 while it has none: whether the cluster has a primary, as a
+client connecting through the edge sees it. It needs no credential and carries
+a status and nothing else.
+
 Each edge serves HAProxy's stats page on `8404/stats`. From inside the edge
 container it is open on loopback (the in-container monitor and the image's
 HEALTHCHECK read it there). Any other client authenticates with HTTP Basic
