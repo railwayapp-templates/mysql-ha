@@ -178,6 +178,20 @@ impl S3Client {
         Ok(bytes.to_vec())
     }
 
+    /// The object's size in bytes, or `None` when the endpoint's HEAD carries
+    /// no Content-Length. What the restore sizes the staged full against.
+    pub async fn object_size(&self, key: &str) -> Result<Option<u64>> {
+        let out = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| head_failure(key, e))?;
+        Ok(out.content_length().and_then(|n| u64::try_from(n).ok()))
+    }
+
     /// Stream an object straight to a local file (used for binlogs, which
     /// `mysqlbinlog` needs as real files on disk).
     pub async fn download_to_file(&self, key: &str, dest: &Path) -> Result<()> {

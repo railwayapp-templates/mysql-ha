@@ -32,7 +32,9 @@
 //!      The real reason this is safe either way: no health server is up yet
 //!      and nothing routes to a boot this fresh regardless.
 //!   4. Load the selected full backup: download the compressed dump to the
-//!      scratch dir, then `gunzip -c <file> | mysql`, then delete it.
+//!      scratch dir, then `gunzip -c <file> | mysql`, then delete it. A
+//!      dump larger than the volume's free space is refused first
+//!      (`volume-too-small`), before anything is downloaded.
 //!   5. Replay binlogs up to the target time.
 //!      - Independent history (anonymous transactions): the full's own
 //!        lineage from its recorded coordinate. A sequence gap with binlogs
@@ -881,6 +883,23 @@ async fn load_full_backup(s3: &S3Client, full: &FullBackupRef, config: &Config) 
     let scratch = Path::new(&config.data_dir).join(SCRATCH_DIR);
     std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
     let local = scratch.join(FULL_DUMP_FILE);
+    // The staged dump shares the volume with the data it loads. Say so up
+    // front, by name and size, rather than run the volume out of space
+    // partway through the download.
+    let dump_bytes = s3
+        .object_size(&full.dump_key)
+        .await
+        .context("sizing the full backup dump")?;
+    match (dump_bytes, volume_free_bytes(&scratch)) {
+        (Some(dump_bytes), Ok(free_bytes)) => {
+            staged_dump_fits(&full.dump_key, dump_bytes, free_bytes)?;
+            info!(dump_bytes, free_bytes, "staging the full backup on the volume");
+        }
+        (None, _) => warn!("the bucket reported no size for the full backup; staging it unchecked"),
+        (_, Err(e)) => {
+            warn!(error = %e, "could not read the volume's free space; staging the full backup unchecked")
+        }
+    }
     let result = async {
         s3.download_to_file(&full.dump_key, &local)
             .await
@@ -890,6 +909,33 @@ async fn load_full_backup(s3: &S3Client, full: &FullBackupRef, config: &Config) 
     .await;
     let _ = std::fs::remove_file(&local);
     result
+}
+
+/// Bytes an unprivileged writer can still put on the filesystem holding `dir`.
+fn volume_free_bytes(dir: &Path) -> Result<u64> {
+    let stat = nix::sys::statvfs::statvfs(dir)
+        .with_context(|| format!("statvfs {}", dir.display()))?;
+    Ok((stat.blocks_available() as u64).saturating_mul(stat.fragment_size() as u64))
+}
+
+/// A `volume-too-small` refusal when the compressed dump alone does not fit
+/// in the volume's free space. Fitting is necessary, not sufficient: the data
+/// the dump loads needs its own room on top, and its size is not known here.
+fn staged_dump_fits(dump_key: &str, dump_bytes: u64, free_bytes: u64) -> Result<()> {
+    if dump_bytes <= free_bytes {
+        return Ok(());
+    }
+    const MIB: u64 = 1024 * 1024;
+    Err(refusal(
+        "volume-too-small",
+        format!(
+            "the full backup {dump_key} is {} MiB compressed and this volume has {} MiB free; \
+             the restore stages the backup on the volume before loading it, so the volume must \
+             hold the backup and the data it loads — grow the volume and restore again",
+            dump_bytes.div_ceil(MIB),
+            free_bytes / MIB,
+        ),
+    ))
 }
 
 async fn import_dump_file(dump: &Path, config: &Config) -> Result<()> {
@@ -1698,6 +1744,32 @@ mod tests {
             .expect("refused");
         assert_eq!(classify_restore_error(&e), ("refused", "recover-config"));
         assert!(format!("{e:#}").contains("BINLOG_RECOVER_FROM_PATH"));
+    }
+
+    #[test]
+    fn a_dump_larger_than_the_free_space_is_refused_by_name_and_size() {
+        const MIB: u64 = 1024 * 1024;
+        let key = "pitr/server-a/full/2026-12-19T18:37:18.614Z.sql.gz";
+        assert!(staged_dump_fits(key, 300 * MIB, 300 * MIB).is_ok());
+        assert!(staged_dump_fits(key, 0, 0).is_ok());
+        let e = staged_dump_fits(key, 300 * MIB + 1, 300 * MIB).expect_err("refused");
+        assert_eq!(classify_restore_error(&e), ("refused", "volume-too-small"));
+        let said = e.to_string();
+        assert!(said.contains(key), "{said}");
+        // Rounded against the caller: the dump up, the free space down.
+        assert!(said.contains("301 MiB compressed"), "{said}");
+        assert!(said.contains("300 MiB free"), "{said}");
+        // The download's context on the way out keeps it a refusal.
+        let wrapped = e.context("loading the full backup");
+        assert_eq!(classify_restore_error(&wrapped), ("refused", "volume-too-small"));
+    }
+
+    #[test]
+    fn the_free_space_of_a_real_directory_is_read() {
+        let dir = temp_dir("free-space");
+        assert!(volume_free_bytes(Path::new(&dir)).unwrap() > 0);
+        assert!(volume_free_bytes(&Path::new(&dir).join("absent")).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
