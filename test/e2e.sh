@@ -4236,8 +4236,43 @@ t_pitr_restore_survives_a_stalled_full_import() {
   [ "$got" = "$src_fp" ] \
     && ok "restored rows match the source ($got)" \
     || bad "restored $got, source $src_fp"
-  docker rm -f "$src" "$dst" >/dev/null 2>&1
-  docker volume rm "mysql-ha-e2e-vol-$src" "mysql-ha-e2e-vol-$dst" >/dev/null 2>&1
+
+  # The staged dump shares the volume with the data it loads. A volume whose
+  # free space is smaller than the dump is refused by name before the
+  # download starts, never run out of space partway through it. 340 MiB of
+  # tmpfs holds a fresh datadir (about 210 MiB) and leaves about 130 MiB, half
+  # of what the 256 MiB dump needs.
+  local small=mysql-pitr-stall-small
+  docker rm -f "$small" >/dev/null 2>&1
+  docker volume rm "mysql-ha-e2e-vol-$small" >/dev/null 2>&1
+  docker volume create --label "$LABEL" --driver local \
+    --opt type=tmpfs --opt device=tmpfs --opt o=size=340m \
+    "mysql-ha-e2e-vol-$small" >/dev/null \
+    || { bad "could not create the size-capped volume"; return; }
+  start_standalone "$small" \
+    -e "BINLOG_RECOVER_FROM_BUCKET=$PITR_BUCKET" \
+    -e "BINLOG_RECOVER_FROM_KEY=$MINIO_ROOT_USER" \
+    -e "BINLOG_RECOVER_FROM_SECRET=$MINIO_ROOT_PASSWORD" \
+    -e "BINLOG_RECOVER_FROM_REGION=us-east-1" \
+    -e "BINLOG_RECOVER_FROM_ENDPOINT=http://mysql-ha-e2e-minio:9000" \
+    -e "BINLOG_RECOVER_FROM_PATH=/e2e-pitr-stall" \
+    -e "MYSQL_RECOVERY_TARGET_TIME=$named_at"
+  wait_until 180 "a restore verdict on the too-small volume" \
+    bash -c 'docker logs '"$small"' 2>&1 | grep -q "point-in-time restore verdict"' \
+    || { bad "no restore verdict on the too-small volume"; docker logs "$small" 2>&1 | tail -30; return; }
+  local small_verdict
+  small_verdict="$(docker logs "$small" 2>&1 | grep '"message":"point-in-time restore verdict"' | head -1)"
+  printf '%s' "$small_verdict" | grep '"verdict":"refused"' | grep -q '"kind":"volume-too-small"' \
+    && ok "a volume with less free space than the dump is refused as volume-too-small" \
+    || bad "the too-small volume was not refused by name: $(printf '%s' "$small_verdict" | grep -oE '"(verdict|kind|reason)":"[^"]{0,200}' | tr '\n' ' ')"
+  printf '%s' "$small_verdict" | grep -q "${dump_key##*/}" \
+    && ok "the refusal names the full backup and the sizes" \
+    || bad "the refusal does not name the full backup: $(printf '%s' "$small_verdict" | grep -oE '"reason":"[^"]{0,200}')"
+  node_logged "$small" "No space left on device" \
+    && bad "the too-small volume ran out of space instead of being refused up front" \
+    || ok "nothing ran the volume out of space"
+  docker rm -f "$src" "$dst" "$small" >/dev/null 2>&1
+  docker volume rm "mysql-ha-e2e-vol-$src" "mysql-ha-e2e-vol-$dst" "mysql-ha-e2e-vol-$small" >/dev/null 2>&1
 }
 
 t_pitr_restore_never_serves_the_half_loaded_database() {
