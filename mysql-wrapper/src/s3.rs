@@ -178,21 +178,6 @@ impl S3Client {
         Ok(bytes.to_vec())
     }
 
-    /// The object's body as a plain `AsyncRead`, for relaying straight into a
-    /// subprocess's stdin (the restore path's `gunzip -c | mysql` load)
-    /// without buffering the whole object in memory first.
-    pub async fn get_object_async_read(&self, key: &str) -> Result<impl AsyncRead + Unpin> {
-        let resp = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-            .with_context(|| format!("GET {key}"))?;
-        Ok(resp.body.into_async_read())
-    }
-
     /// Stream an object straight to a local file (used for binlogs, which
     /// `mysqlbinlog` needs as real files on disk).
     pub async fn download_to_file(&self, key: &str, dest: &Path) -> Result<()> {
