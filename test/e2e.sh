@@ -4227,6 +4227,10 @@ t_pitr_restore_survives_a_stalled_full_import() {
   docker logs "$dst" 2>&1 | grep '"message":"point-in-time restore verdict"' | head -1 | grep -q '"verdict":"completed"' \
     && ok "the first attempt completed despite the pause" \
     || { bad "the paused import failed the restore: $(docker logs "$dst" 2>&1 | grep '"message":"point-in-time restore verdict"' | head -1 | grep -oE '"reason":"[^"]{0,160}')"; return; }
+  # The verdict is logged after the restore-phase server has shut down and
+  # before the serving one is up: wait for that one before reading the rows.
+  wait_standalone_sql_ready "$dst" 180 \
+    || { bad "the restored node never served SQL after the verdict"; docker logs "$dst" 2>&1 | tail -30; return; }
   local got
   got="$(sql "$dst" "SELECT CONCAT(COUNT(*), ':', BIT_XOR(CRC32(payload))) FROM t.big")"
   [ "$got" = "$src_fp" ] \
