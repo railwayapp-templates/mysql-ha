@@ -31,8 +31,8 @@
 //!      logs a warning and moves on rather than failing the restore over it.
 //!      The real reason this is safe either way: no health server is up yet
 //!      and nothing routes to a boot this fresh regardless.
-//!   4. Load the selected full backup (`gunzip -c | mysql`, streamed
-//!      straight from the bucket — nothing stages the whole dump on disk).
+//!   4. Load the selected full backup: download the compressed dump to the
+//!      scratch dir, then `gunzip -c <file> | mysql`, then delete it.
 //!   5. Replay binlogs up to the target time.
 //!      - Independent history (anonymous transactions): the full's own
 //!        lineage from its recorded coordinate. A sequence gap with binlogs
@@ -95,6 +95,7 @@ use tracing::{error, info, warn};
 
 const RESTORE_STATE_FILE: &str = ".pitr_restore_state.json";
 const SCRATCH_DIR: &str = ".pitr_restore_binlogs";
+const FULL_DUMP_FILE: &str = "full.sql.gz";
 
 /// Extra mysqld flags for the restore-phase server when the archive is one
 /// shared GTID history (see the module doc). Replaying another lineage
@@ -472,9 +473,14 @@ pub async fn run_reporting(config: &Config) -> Result<()> {
                 } else {
                     RestoreStatus::Failed
                 };
-                if let Err(m) =
-                    write_restore_marker(&config.data_dir, status, target, None, Some(&reason), attempt)
-                {
+                if let Err(m) = write_restore_marker(
+                    &config.data_dir,
+                    status,
+                    target,
+                    None,
+                    Some(&reason),
+                    attempt,
+                ) {
                     warn!(error = %m, "could not record the restore verdict in the marker");
                 }
             }
@@ -868,24 +874,37 @@ async fn discover_fulls(s3: &S3Client, location: &S3Location) -> Result<Vec<Full
     Ok(fulls)
 }
 
-/// `gunzip -c | mysql`, streamed straight from the bucket through both
-/// subprocesses — nothing buffers the whole (potentially huge) dump.
+/// Stage the dump in the scratch dir, then `gunzip -c <file> | mysql`. A body
+/// streamed from the bucket straight into mysql broke whenever the import
+/// paused long enough, and mysql reported the cut-off statement as a 1064.
 async fn load_full_backup(s3: &S3Client, full: &FullBackupRef, config: &Config) -> Result<()> {
+    let scratch = Path::new(&config.data_dir).join(SCRATCH_DIR);
+    std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    let local = scratch.join(FULL_DUMP_FILE);
+    let result = async {
+        s3.download_to_file(&full.dump_key, &local)
+            .await
+            .with_context(|| format!("downloading {}", full.dump_key))?;
+        import_dump_file(&local, config).await
+    }
+    .await;
+    let _ = std::fs::remove_file(&local);
+    result
+}
+
+async fn import_dump_file(dump: &Path, config: &Config) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
-    let s3_reader = s3
-        .get_object_async_read(&full.dump_key)
-        .await
-        .context("GET the full backup dump")?;
-
+    let file = std::fs::File::open(dump).with_context(|| format!("opening {}", dump.display()))?;
     let mut gunzip = Command::new("gunzip")
         .arg("-c")
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("spawning gunzip")?;
+    let gunzip_said = tokio::spawn(stderr_tail(gunzip.stderr.take()));
     let mut mysql = Command::new("mysql")
         .arg(format!("--socket={}", config.socket_path))
         .arg("-uroot")
@@ -899,30 +918,32 @@ async fn load_full_backup(s3: &S3Client, full: &FullBackupRef, config: &Config) 
         .context("spawning mysql")?;
     let mysql_said = tokio::spawn(stderr_tail(mysql.stderr.take()));
 
-    let mut gunzip_stdin = gunzip.stdin.take().context("gunzip stdin was not piped")?;
     let gunzip_stdout = gunzip
         .stdout
         .take()
         .context("gunzip stdout was not piped")?;
     let mut mysql_stdin = mysql.stdin.take().context("mysql stdin was not piped")?;
-
-    let relay_in = tokio::spawn(async move {
-        let mut reader = s3_reader;
-        tokio::io::copy(&mut reader, &mut gunzip_stdin).await?;
-        gunzip_stdin.shutdown().await
-    });
-    let relay_out = tokio::spawn(async move {
+    let relay = tokio::spawn(async move {
         let mut reader = gunzip_stdout;
         tokio::io::copy(&mut reader, &mut mysql_stdin).await?;
         mysql_stdin.shutdown().await
     });
 
-    let (in_result, out_result) = tokio::join!(relay_in, relay_out);
+    let relay_result = relay.await;
     let gunzip_status = gunzip.wait().await.context("waiting for gunzip")?;
     let mysql_status = mysql.wait().await.context("waiting for mysql")?;
+    let gunzip_said = gunzip_said.await.unwrap_or_default();
     let mysql_said = mysql_said.await.unwrap_or_default();
-    // The client's own words first: a quit on error is the cause the relay's
-    // broken pipe only reflects.
+    // A corrupt dump ends mid-statement, so mysql's 1064 is only the symptom:
+    // name gunzip's failure first when it said something itself.
+    if !gunzip_status.success() && !gunzip_said.is_empty() && !gunzip_said.contains("Broken pipe") {
+        anyhow::bail!(
+            "{}",
+            with_said(&format!("gunzip exited with {gunzip_status}"), &gunzip_said)
+        );
+    }
+    // The client's own words next: a quit on error is the cause the relay's
+    // broken pipe (and gunzip's SIGPIPE) only reflects.
     if !mysql_status.success() {
         anyhow::bail!(
             "{}",
@@ -932,10 +953,7 @@ async fn load_full_backup(s3: &S3Client, full: &FullBackupRef, config: &Config) 
             )
         );
     }
-    in_result
-        .context("relay task panicked")?
-        .context("streaming the dump from S3 into gunzip")?;
-    out_result
+    relay_result
         .context("relay task panicked")?
         .with_context(|| with_said("streaming gunzip's output into mysql", &mysql_said))?;
     if !gunzip_status.success() {
@@ -1115,8 +1133,8 @@ struct BinlogWitness {
 /// its first bytes — the two events sit at the very start of the file.
 fn read_binlog_head(path: &Path) -> Result<pitr::BinlogHead> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut bytes = Vec::new();
     file.by_ref()
         .take(pitr::BINLOG_HEAD_READ_BYTES as u64)
@@ -1831,7 +1849,10 @@ mod tests {
         // The marker survives the wipe: it is the attempt counter that bounds
         // the retry (MAX_RESTORE_ATTEMPTS). The datadir itself is gone — the
         // `mysql` schema directory is what datadir_is_initialized() reads.
-        assert!(crashed_mid_restore(&dir), "the marker must survive the wipe");
+        assert!(
+            crashed_mid_restore(&dir),
+            "the marker must survive the wipe"
+        );
         assert_eq!(recorded_attempts(&dir), 1);
         assert!(
             !Path::new(&dir).join("mysql").exists(),
@@ -1863,7 +1884,11 @@ mod tests {
             attempt,
         )
         .unwrap();
-        assert_eq!(recorded_attempts(&dir), 1, "a terminal write keeps the count");
+        assert_eq!(
+            recorded_attempts(&dir),
+            1,
+            "a terminal write keeps the count"
+        );
         // The wipe between attempts keeps the marker, so attempt 2 counts on.
         reset_partial_restore(&dir).unwrap();
         let attempt = recorded_attempts(&dir) + 1;

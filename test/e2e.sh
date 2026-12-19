@@ -4154,6 +4154,92 @@ t_pitr_restore_replays_a_large_single_statement() {
   docker volume rm mysql-ha-e2e-vol-mysql-pitr-big-src mysql-ha-e2e-vol-mysql-pitr-big-restore >/dev/null 2>&1
 }
 
+t_pitr_restore_survives_a_stalled_full_import() {
+  log "t_pitr_restore_survives_a_stalled_full_import (the full's import pauses for 60 s mid-load)"
+  # A full streamed from the bucket straight into mysql broke whenever the
+  # import stopped reading for ~30 s: mysql got the cut-off statement and the
+  # restore failed with a 1064 that named neither the bucket nor gunzip. The
+  # mysql client is SIGSTOPped mid-load here; the restore must still complete.
+  local src=mysql-pitr-stall-src dst=mysql-pitr-stall-restore
+  docker rm -f "$src" "$dst" mysql-ha-e2e-minio >/dev/null 2>&1
+  docker volume rm "mysql-ha-e2e-vol-$src" "mysql-ha-e2e-vol-$dst" mysql-ha-e2e-minio-data >/dev/null 2>&1
+  start_minio || { bad "minio never became healthy"; return; }
+  start_standalone "$src" \
+    -e "BINLOG_ARCHIVE_BUCKET=$PITR_BUCKET" \
+    -e "BINLOG_ARCHIVE_KEY=$MINIO_ROOT_USER" \
+    -e "BINLOG_ARCHIVE_SECRET=$MINIO_ROOT_PASSWORD" \
+    -e "BINLOG_ARCHIVE_REGION=us-east-1" \
+    -e "BINLOG_ARCHIVE_ENDPOINT=http://mysql-ha-e2e-minio:9000" \
+    -e "BINLOG_ARCHIVE_PATH=/e2e-pitr-stall" \
+    -e "BINLOG_FULL_BACKUP_INTERVAL_SECONDS=86400" \
+    -e "HEALTH_API_PASSWORD=$API_PW"
+  wait_standalone_sql_ready "$src" 120 || { bad "PITR source node never became healthy"; return; }
+  wait_until 120 "initial full backup completed" \
+    bash -c 'docker logs '"$src"' 2>&1 | grep -q "initial full backup completed"' \
+    || { bad "initial full backup never completed"; docker logs "$src" 2>&1 | tail -40; return; }
+
+  # 256 MiB of incompressible rows, so the import outlasts the moment it is caught.
+  sql "$src" "CREATE DATABASE t; CREATE TABLE t.big (id INT AUTO_INCREMENT PRIMARY KEY, payload VARBINARY(4096) NOT NULL);" \
+    || { bad "could not create the table"; return; }
+  local i
+  for i in $(seq 1 8); do
+    sql "$src" "SET SESSION cte_max_recursion_depth = 20000; INSERT INTO t.big (payload) WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 8192) SELECT CONCAT(RANDOM_BYTES(1024), RANDOM_BYTES(1024), RANDOM_BYTES(1024), RANDOM_BYTES(1024)) FROM n;" \
+      || { bad "load batch $i failed on the source"; return; }
+  done
+  local src_fp
+  src_fp="$(sql "$src" "SELECT CONCAT(COUNT(*), ':', BIT_XOR(CRC32(payload))) FROM t.big")"
+  [ "$(http_code "$src" http://localhost:8080/pitr/full-backup --post-data="" --header="$(basic_auth_header railway "$API_PW")")" = "202" ] \
+    || { bad "the full-backup trigger was not accepted"; return; }
+  wait_until 300 "the full carrying the rows completed" \
+    bash -c 'docker logs '"$src"' 2>&1 | grep -q "triggered full backup completed"' \
+    || { bad "the triggered full never completed"; docker logs "$src" 2>&1 | tail -40; return; }
+  local dump_key named_at
+  dump_key="$(mc_find_keys e2e-pitr-stall/ | grep '/full/.*\.sql\.gz$' | sort | tail -1)"
+  named_at="${dump_key##*/}"; named_at="${named_at%.sql.gz}"
+  ok "source holds $src_fp, captured by the full named $named_at"
+
+  start_standalone "$dst" \
+    -e "BINLOG_RECOVER_FROM_BUCKET=$PITR_BUCKET" \
+    -e "BINLOG_RECOVER_FROM_KEY=$MINIO_ROOT_USER" \
+    -e "BINLOG_RECOVER_FROM_SECRET=$MINIO_ROOT_PASSWORD" \
+    -e "BINLOG_RECOVER_FROM_REGION=us-east-1" \
+    -e "BINLOG_RECOVER_FROM_ENDPOINT=http://mysql-ha-e2e-minio:9000" \
+    -e "BINLOG_RECOVER_FROM_PATH=/e2e-pitr-stall" \
+    -e "MYSQL_RECOVERY_TARGET_TIME=$named_at"
+  # The import's client is the only `mysql --socket=... --max-allowed-packet=...`.
+  local pid="" k
+  for k in $(seq 1 600); do
+    pid="$(docker exec "$dst" sh -c 'for p in /proc/[0-9]*; do c=$(tr "\0" " " < $p/cmdline 2>/dev/null); case "$c" in mysql\ --socket*max-allowed-packet*) echo ${p#/proc/};; esac; done' 2>/dev/null | head -1)"
+    [ -n "$pid" ] && break
+    sleep 0.2
+  done
+  [ -n "$pid" ] || { bad "never caught the full's import running"; docker logs "$dst" 2>&1 | tail -30; return; }
+  docker exec "$dst" sh -c "kill -STOP $pid" || { bad "could not stop the import's client"; return; }
+  [ "$(docker exec "$dst" sh -c "cut -d' ' -f3 /proc/$pid/stat")" = "T" ] \
+    || { bad "the import's client did not stop"; return; }
+  sleep 60
+  docker exec "$dst" sh -c "kill -CONT $pid"
+  ok "the full's import was paused for 60 s"
+
+  wait_until 600 "a restore verdict" \
+    bash -c 'docker logs '"$dst"' 2>&1 | grep -q "point-in-time restore verdict"' \
+    || { bad "no restore verdict"; docker logs "$dst" 2>&1 | tail -30; return; }
+  docker logs "$dst" 2>&1 | grep '"message":"point-in-time restore verdict"' | head -1 | grep -q '"verdict":"completed"' \
+    && ok "the first attempt completed despite the pause" \
+    || { bad "the paused import failed the restore: $(docker logs "$dst" 2>&1 | grep '"message":"point-in-time restore verdict"' | head -1 | grep -oE '"reason":"[^"]{0,160}')"; return; }
+  # The verdict is logged after the restore-phase server has shut down and
+  # before the serving one is up: wait for that one before reading the rows.
+  wait_standalone_sql_ready "$dst" 180 \
+    || { bad "the restored node never served SQL after the verdict"; docker logs "$dst" 2>&1 | tail -30; return; }
+  local got
+  got="$(sql "$dst" "SELECT CONCAT(COUNT(*), ':', BIT_XOR(CRC32(payload))) FROM t.big")"
+  [ "$got" = "$src_fp" ] \
+    && ok "restored rows match the source ($got)" \
+    || bad "restored $got, source $src_fp"
+  docker rm -f "$src" "$dst" >/dev/null 2>&1
+  docker volume rm "mysql-ha-e2e-vol-$src" "mysql-ha-e2e-vol-$dst" >/dev/null 2>&1
+}
+
 t_pitr_restore_never_serves_the_half_loaded_database() {
   log "t_pitr_restore_never_serves_the_half_loaded_database (the restore-phase server must refuse TCP until replay is done)"
   # Regression for a silent, customer-visible data-loss LOOK-ALIKE.
@@ -6241,6 +6327,7 @@ ALL_TESTS=(
   t_pitr_archive_root_belongs_to_one_service
   t_pitr_restore_never_serves_the_half_loaded_database
   t_pitr_restore_replays_a_large_single_statement
+  t_pitr_restore_survives_a_stalled_full_import
   t_pitr_retention_expires_the_archive_without_breaking_restore
   t_pitr_restore_silently_stops_short_of_target
   t_binlog_expiry_silently_loses_unshipped_data
